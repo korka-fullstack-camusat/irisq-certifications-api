@@ -295,11 +295,14 @@ async def generate_and_upload_candidate_pdf(candidate_info: dict, questions: lis
         table_activities = q_data.get("table_activities") or []
 
         if q_type == "qcm" and q_data.get("options"):
-            chosen = _get(q_id)
+            # Une ou plusieurs propositions cochées, séparées par un retour à la ligne
+            raw_choice = _get(q_id)
+            chosen = [c for c in raw_choice.split("\n") if c]
             for opt in q_data["options"]:
-                _checkbox_line(pdf, sanitize_text(opt), checked=(opt == chosen))
-            if chosen and chosen not in q_data["options"]:
-                _answer_block(pdf, chosen)
+                _checkbox_line(pdf, sanitize_text(opt), checked=(opt in chosen))
+            unknown = [c for c in chosen if c not in q_data["options"]]
+            if unknown:
+                _answer_block(pdf, "<br>".join(unknown))
             elif not chosen:
                 _no_answer(pdf)
             if q_data.get("has_justification"):
