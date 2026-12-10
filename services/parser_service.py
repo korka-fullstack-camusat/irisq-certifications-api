@@ -1013,10 +1013,16 @@ def parse_exam_text(raw_text: str, case_study_block: dict | None = None) -> list
         clean = re.sub(r"^([□☐○◦◻▪●•\-–]|[A-Ea-e][.)]|\([A-Ea-e]\))\s*", "", clean)
         return clean.strip()
 
+    prev_kind = ""
     for line in lines:
         kind = _classify_line(line)
         prev_was_option = last_was_option
         last_was_option = False
+        # Suite d'un titre de section coupé en fin de ligne dans le document
+        if kind == "TEXT" and prev_kind == "SECTION" and current_q is None:
+            current_section = f"{current_section} {line}"
+            continue
+        prev_kind = kind
 
         if kind in ("NOISE", "SKIP"):
             continue
