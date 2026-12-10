@@ -141,6 +141,7 @@ async def generate_and_upload_candidate_pdf(candidate_info: dict, questions: lis
             key=lambda k: q_order.index(k) if k in q_order else 9999
         )
 
+        last_context = ""
         for i, q_id in enumerate(sorted_ids, 1):
             entry    = grouped[q_id]
             q_data   = entry["question"]
@@ -148,10 +149,22 @@ async def generate_and_upload_candidate_pdf(candidate_info: dict, questions: lis
             q_type   = q_data.get("type", "open")
             parts    = q_data.get("parts", [])
 
+            # ── Énoncé de l'étude de cas, une fois avant ses questions ────
+            context = q_data.get("context") or ""
+            if context and context != last_context:
+                pdf.set_font("helvetica", "B", 11)
+                pdf.set_text_color(26, 35, 126)
+                pdf.multi_cell(pdf.epw, 6, sanitize_text(context.split("\n")[0]))
+                pdf.set_font("helvetica", "I", 10)
+                pdf.set_text_color(60, 60, 60)
+                pdf.multi_cell(pdf.epw, 5, sanitize_text("\n".join(context.split("\n")[1:])))
+                pdf.ln(3)
+            last_context = context
+
             # ── Titre de la question ──────────────────────────────────────
             pdf.set_font("helvetica", "B", 11)
             pdf.set_text_color(26, 35, 126)
-            pdf.cell(pdf.epw, 8, f"Question {i}", new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(pdf.epw, 8, f"Question {q_data.get('number') or i}", new_x="LMARGIN", new_y="NEXT")
 
             # ── Texte de la question ──────────────────────────────────────
             pdf.set_font("helvetica", "", 10)

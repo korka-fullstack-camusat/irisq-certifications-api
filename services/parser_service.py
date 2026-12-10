@@ -821,6 +821,20 @@ def parse_exam_document(file_path: str) -> list:
     return parse_exam_text(raw_text, case_study_block=case_study_block)
 
 
+_CHECKBOX_CODEPOINTS = {
+    0x2022, 0x25A1, 0x2610, 0x25CF,  # Unicode bullets/boxes
+    0x25E6, 0x25AA, 0x25CB, 0x25FB,
+}
+
+# "Cas N°1 :", "Cas n° 2 :", "CAS 3 :" — début d'une étude de cas (énoncé + questions liées)
+_CASE_HEADER_RE = re.compile(r"^Cas\s*(?:N\s*[°ºo]\s*)?\d+\s*[:.\-]?\s*$", re.IGNORECASE)
+
+
+def _is_checkbox_char(ch: str) -> bool:
+    cp = ord(ch)
+    return 0xE000 <= cp <= 0xF8FF or cp in _CHECKBOX_CODEPOINTS
+
+
 def _classify_line(line: str) -> str:
     """
     Classifie une ligne en catégorie : SKIP | SECTION | SUBSECTION |
@@ -895,11 +909,9 @@ def _classify_line(line: str) -> str:
     #  = caractère Wingdings checkbox utilisé dans les PDFs IRISQ (détecté par pdfplumber)
     # □☐○◦◻▪●• = variantes Unicode classiques
     # \uf07f = Wingdings checkbox in IRISQ PDFs, extracted as-is by pdfplumber
-    if line and ord(line[0]) in (
-        0xF07F, 0xF06F, 0xF0B7, 0xF0A7,  # Wingdings variants
-        0x2022, 0x25A1, 0x2610, 0x25CF,  # Unicode bullets/boxes
-        0x25E6, 0x25AA, 0x25CB, 0x25FB,
-    ):
+    # Toute la zone Unicode privée (U+E000–U+F8FF) est acceptée : Word exporte les
+    # cases Wingdings/Symbol sous des codes variables selon la police (F07F, F0F0…)
+    if line and _is_checkbox_char(line[0]):
         return "OPTION"
     if re.match(r"^[□☐○◦◻▪●•]\s*.{1,}", line):
         return "OPTION"
@@ -954,6 +966,9 @@ def parse_exam_text(raw_text: str, case_study_block: dict | None = None) -> list
     # Dès qu'on atteint la légende/tableau (zone reconstruite proprement en HTML via
     # table_html), on arrête de recopier le texte linéarisé brut (qui serait garbled)
     travail_table_started = False
+    # Vrai juste après une option QCM : une ligne TEXT suivante est la suite de
+    # cette option (retour à la ligne dans le document), pas du texte de question
+    last_was_option = False
 
     def _save():
         nonlocal current_q, current_part
@@ -981,17 +996,18 @@ def parse_exam_text(raw_text: str, case_study_block: dict | None = None) -> list
             "options":           [],
             "parts":             [],      # sous-questions pour les composées
             "has_justification": False,
+            # Numéro tel qu'écrit dans le document (repart à 1 dans chaque partie)
+            "number":            "",
+            # Énoncé de l'étude de cas ("Cas N°1 : …") affiché une seule fois avant
+            # ses questions — séparé du texte pour ne pas le répéter à chaque question
+            "context":           current_context.strip(),
         }
 
     def _opt_text(line: str) -> str:
         """Extrait le texte propre d'une ligne d'option."""
         # Supprime les caractères Wingdings/checkbox en début (ord F07F, F06F…)
         clean = line
-        while clean and ord(clean[0]) in (
-            0xF07F, 0xF06F, 0xF0B7, 0xF0A7,
-            0x2022, 0x25A1, 0x2610, 0x25CF,
-            0x25E6, 0x25AA, 0x25CB, 0x25FB,
-        ):
+        while clean and _is_checkbox_char(clean[0]):
             clean = clean[1:]
         # Supprime les préfixes textuels (A., (B), -, •…)
         clean = re.sub(r"^([□☐○◦◻▪●•\-–]|[A-Ea-e][.)]|\([A-Ea-e]\))\s*", "", clean)
@@ -999,6 +1015,8 @@ def parse_exam_text(raw_text: str, case_study_block: dict | None = None) -> list
 
     for line in lines:
         kind = _classify_line(line)
+        prev_was_option = last_was_option
+        last_was_option = False
 
         if kind in ("NOISE", "SKIP"):
             continue
@@ -1087,8 +1105,9 @@ def parse_exam_text(raw_text: str, case_study_block: dict | None = None) -> list
             current_q["text"] += "\n" + _fix_replacement_chars(line)
             continue
 
-        # ── "Contexte N : …" — étude de cas : texte affiché avant les questions liées ──
-        if re.match(r"^Contexte\s*\d+\s*[:.]", line, re.IGNORECASE):
+        # ── "Contexte N : …" / "Cas N°N :" — étude de cas : énoncé affiché avant les
+        # questions liées ; chaque nouveau cas remplace l'énoncé du précédent ──
+        if re.match(r"^Contexte\s*\d+\s*[:.]", line, re.IGNORECASE) or _CASE_HEADER_RE.match(line):
             _save()
             current_context    = line
             collecting_context = True
@@ -1096,9 +1115,8 @@ def parse_exam_text(raw_text: str, case_study_block: dict | None = None) -> list
 
         if kind == "QUESTION":
             _save()
+            num_match  = re.match(r"^(?:Q\s*|Question\s+)?(\d{1,2})\s*[.:)]", line, re.IGNORECASE)
             clean_text = re.sub(r"^(\d{1,2})[.)]\s*", "", line).strip()
-            if current_context:
-                clean_text = f"{current_context}\n\n{clean_text}"
             collecting_context = False
             if in_vraifaux_section:
                 # Question composée : main text + sous-questions a/b/c à venir
@@ -1109,6 +1127,8 @@ def parse_exam_text(raw_text: str, case_study_block: dict | None = None) -> list
                                          current_subsection, re.IGNORECASE))
                 current_q   = _new_q(clean_text, "qcm" if in_qcm else "open")
                 current_part = None
+            if num_match:
+                current_q["number"] = num_match.group(1)
             continue
 
         # ── Ligne "Vrai ☐ Faux ☐" → marquer la sous-question courante comme vraifaux ──
@@ -1152,13 +1172,23 @@ def parse_exam_text(raw_text: str, case_study_block: dict | None = None) -> list
                 opt = _opt_text(line)
                 if opt:
                     current_q["options"].append(opt)
+                    last_was_option = True
             continue
 
         # ── Accumulation du texte de contexte (paragraphe sous "Contexte N :") ──
         if collecting_context:
             # Exclure l'en-tête "Questions d'évaluation" qui suit le paragraphe
             if not re.match(r"^Questions?\s+d.[ée]valuation", line, re.IGNORECASE):
-                current_context += "\n" + _fix_replacement_chars(line)
+                # Retour à la ligne du PDF = simple césure : on recolle avec une espace,
+                # sauf juste après le titre ("Cas N°1 :") qui reste sur sa propre ligne
+                sep = "\n" if "\n" not in current_context else " "
+                current_context += sep + _fix_replacement_chars(line)
+            continue
+
+        # TEXT juste après une option : suite de l'option sur la ligne suivante
+        if prev_was_option and current_q is not None and current_q.get("options"):
+            current_q["options"][-1] += " " + _fix_replacement_chars(line)
+            last_was_option = True
             continue
 
         # TEXT : continuation du texte de question
@@ -1169,7 +1199,8 @@ def parse_exam_text(raw_text: str, case_study_block: dict | None = None) -> list
             if current_q.get("type") == "compound" and not current_part:
                 current_q["text"] += "\n" + _fix_replacement_chars(line)
             elif current_q.get("type") != "compound":
-                current_q["text"] += "\n" + _fix_replacement_chars(line)
+                # Retour à la ligne du PDF = simple césure de la question → espace
+                current_q["text"] += " " + _fix_replacement_chars(line)
 
     # Sauvegarder la dernière sous-question si composée
     if current_q and current_q.get("type") == "compound" and current_part:
