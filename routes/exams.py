@@ -14,6 +14,9 @@ import os
 import secrets
 import urllib.parse
 import traceback
+from services.exam_rooms import (
+    active_room_ids, check_new_room, create_room, load_surveillants, send_candidate_emails, send_surveillant_emails,
+)
 from services.parser_service import parse_exam_document, document_to_html
 
 router = APIRouter()
@@ -199,6 +202,7 @@ async def delete_exam(id: str, current_user: UserOut = Depends(require_role(["RH
         
     deleted = await db["exams"].delete_one({"_id": ObjectId(id)})
     if deleted.deleted_count == 1:
+        await db["exam_rooms"].delete_many({"exam_id": id})
         return {"message": "Exam deleted successfully"}
         
     raise HTTPException(status_code=404, detail=f"Exam {id} not found")
@@ -252,6 +256,8 @@ async def update_exam(
 
 class PublishExamBody(BaseModel):
     selected_response_ids: Optional[List[str]] = None  # None = tous les approuvés
+    surveillant_ids: List[str] = []         # avec surveillants → session d'examen surveillée
+    scheduled_at: Optional[datetime] = None  # date et heure de la session
 
 
 @router.get("/exams/{id}/candidates", response_description="Candidats validés pour cet examen")
@@ -280,6 +286,7 @@ async def get_exam_candidates(
         ],
     }).to_list(1000)
 
+    in_session = await active_room_ids(id)
     result = []
     for r in approved:
         first_name = r.get("answers", {}).get("Prénom", "")
@@ -290,6 +297,8 @@ async def get_exam_candidates(
             "public_id":   r.get("public_id", ""),
             "name":        full_name,
             "email":       r.get("email", ""),
+            "submitted":   r.get("exam_status") in ("submitted", "graded"),
+            "in_session":  str(r["_id"]) in in_session,
         })
 
     return result
@@ -333,6 +342,17 @@ async def publish_exam(
             ],
         }).to_list(1000)
 
+    # ── Session surveillée : tout vérifier avant de modifier quoi que ce soit ──
+    in_session = await active_room_ids(id)
+    if any(str(r["_id"]) in in_session for r in approved_responses):
+        raise HTTPException(status_code=409, detail="Un des candidats est déjà dans une session de cet examen.")
+    surveillants = []
+    if body.surveillant_ids:
+        if not body.scheduled_at:
+            raise HTTPException(status_code=400, detail="Indiquez la date et l'heure de l'examen.")
+        surveillants = await load_surveillants(body.surveillant_ids)
+        await check_new_room(exam, approved_responses)
+
     # ── Réinitialiser exam_convoked pour TOUS les candidats de cette certification ──
     # Ceci garantit que si un ancien examen a été supprimé et un nouveau créé,
     # seuls les candidats sélectionnés dans ce nouveau publish voient le bouton.
@@ -342,6 +362,8 @@ async def publish_exam(
             {"answers.Certification souhaitee":  certification_name},
         ]
     }
+    # (sauf ceux qui attendent dans une autre session prévue ou ouverte de cet examen)
+    cert_filter["_id"] = {"$nin": [ObjectId(i) for i in in_session]}
     await db["responses"].update_many(cert_filter, {"$set": {"exam_convoked": False}})
 
     notified_count = 0
@@ -367,7 +389,7 @@ async def publish_exam(
         candidat_link = f"{frontend_url}/candidat/login"
         deadline      = exam.get("deadline")
 
-        if candidate_email:
+        if candidate_email and not surveillants:
             background_tasks.add_task(
                 notify_candidate_exam_link,
                 to_email       = candidate_email,
@@ -377,7 +399,18 @@ async def publish_exam(
                 candidat_link  = candidat_link,
                 deadline       = deadline,
             )
+        if candidate_email:
             notified_count += 1
+
+    # Une ancienne session fermée ne doit plus bloquer les candidats reconvoqués.
+    await db["exam_rooms"].update_many(
+        {"exam_id": id, "status": "closed"},
+        {"$pullAll": {"response_ids": [str(r["_id"]) for r in approved_responses]}},
+    )
+    if surveillants:
+        room = await create_room(exam, approved_responses, surveillants, body.scheduled_at, current_user.email)
+        background_tasks.add_task(send_candidate_emails, room, approved_responses)
+        background_tasks.add_task(send_surveillant_emails, room, room["surveillants"])
 
     return {
         "message": "Exam published successfully",

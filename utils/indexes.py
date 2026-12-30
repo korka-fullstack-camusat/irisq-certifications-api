@@ -74,6 +74,8 @@ async def create_indexes() -> None:
     # ── exam_rooms ─────────────────────────────────────────────────────────────
     await _safe_create_indexes(db["exam_rooms"], [
         IndexModel([("exam_id", ASCENDING), ("response_ids", ASCENDING)]),
+        IndexModel([("surveillants.token", ASCENDING)]),
+        IndexModel([("candidate_links.token", ASCENDING)]),
     ], "exam_rooms")
 
     # ── forms ──────────────────────────────────────────────────────────────────

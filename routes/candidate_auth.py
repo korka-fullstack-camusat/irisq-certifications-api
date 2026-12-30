@@ -197,6 +197,11 @@ async def candidate_login(payload: CandidateLoginIn = Body(...)):
             detail="Votre candidature a été rejetée. Vos identifiants ont été désactivés.",
         )
 
+    return await _open_session(response)
+
+
+async def _open_session(response: dict) -> CandidateLoginOut:
+    db = get_database()
     response_id = str(response["_id"])
     public_id = response.get("public_id")
 
@@ -429,7 +434,7 @@ async def candidate_ensure_exam_content(
 
     room = await find_candidate_room(await _own_response_ids(candidate), exam_id)
     if room and room["status"] != "open":
-        raise HTTPException(status_code=409, detail="La salle d'examen n'est pas ouverte.")
+        raise HTTPException(status_code=409, detail="La session d'examen n'est pas ouverte.")
 
     # Si le contenu HTML est déjà présent ET contient du texte visible → rien à faire.
     # Un HTML "whitespace-only" (<div>&nbsp;</div>) est considéré comme vide :
@@ -493,6 +498,12 @@ async def _own_response_ids(candidate: dict) -> list[str]:
     return [str(d["_id"]) for d in docs]
 
 
+class AnswerIn(BaseModel):
+    viewer_id: str = Field(max_length=64)
+    conn_id: str = Field(max_length=64)
+    sdp: str = Field(max_length=40_000)
+
+
 class LiveIn(BaseModel):
     response_id: str
     exam_id: str
@@ -505,25 +516,44 @@ class LiveIn(BaseModel):
     alert_count: int = Field(0, ge=0, le=1_000_000)
     alerts: List[str] = Field(default_factory=list, max_length=10)
     frame: Optional[str] = Field(None, max_length=live_monitor.MAX_FRAME_CHARS)
+    answers: List[AnswerIn] = Field(default_factory=list, max_length=20)
 
 
 @router.post("/exam/live")
 async def candidate_exam_live(payload: LiveIn = Body(...), candidate=Depends(get_current_candidate)):
-    """Signal régulier du candidat : présence, avancement, alertes et image webcam.
+    """Signal régulier du candidat : présence, avancement, alertes et mise en relation vidéo.
 
-    Renvoie l'état de sa salle, et `watched` : l'image n'est envoyée que si un
-    surveillant regarde réellement la salle.
+    `offers` : demandes de liaison vidéo auxquelles répondre. `frame` : une image fixe est
+    attendue car la liaison directe n'est pas (encore) établie.
     """
     if payload.response_id not in await _own_response_ids(candidate):
         raise HTTPException(status_code=403, detail="Ce dossier n'est pas le vôtre.")
     room = await find_candidate_room([payload.response_id], payload.exam_id)
     if not room:
-        return {"room": None, "watched": False}
-    room_id = str(room["_id"])
-    state = payload.model_dump(exclude={"response_id", "exam_id", "frame"})
+        return {"room": None, "active": False, "frame": False, "offers": []}
+    room_id, rid = str(room["_id"]), payload.response_id
+    state = payload.model_dump(exclude={"response_id", "exam_id", "frame", "answers"})
     state["alerts"] = [a[:200] for a in payload.alerts]
-    live_monitor.record(payload.response_id, room_id, state, payload.frame if payload.phase == "exam" else None)
-    return {"room": room_info(room), "watched": payload.phase == "exam" and live_monitor.is_watched(room_id)}
+    live_monitor.record(rid, room_id, state, payload.frame)
+    for a in payload.answers:
+        live_monitor.add_answer(rid, room_id, a.viewer_id, a.conn_id, a.sdp)
+    active, frame = live_monitor.viewer_needs(rid, room_id)
+    offers = live_monitor.take_offers(rid, room_id) if payload.camera else []
+    return {"room": room_info(room), "active": active, "frame": frame, "offers": offers}
+
+
+@router.post("/exam-link/{link_token}", response_model=CandidateLoginOut)
+async def candidate_exam_link(link_token: str):
+    """Connexion par le lien personnel reçu dans la convocation à une session d'examen."""
+    db = get_database()
+    room = await db["exam_rooms"].find_one({"candidate_links.token": link_token})
+    if not room or room["status"] == "closed":
+        raise HTTPException(status_code=404, detail="Ce lien n'est plus valable : la session est terminée ou annulée.")
+    rid = next(c["response_id"] for c in room["candidate_links"] if c["token"] == link_token)
+    response = await db["responses"].find_one({"_id": ObjectId(rid)})
+    if not response or response.get("credentials_blocked"):
+        raise HTTPException(status_code=403, detail="Votre accès a été désactivé.")
+    return await _open_session(response)
 
 
 class ReportBlockedIn(BaseModel):

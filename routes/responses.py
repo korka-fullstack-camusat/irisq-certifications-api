@@ -449,7 +449,7 @@ async def list_multi_candidatures(
 
 
 @router.get("/forms/{form_id}/responses", response_description="Get all responses for a form")
-async def list_responses(form_id: str, current_user: UserOut = Depends(require_role(["RH", "EVALUATEUR", "CORRECTEUR", "COMITE"]))):
+async def list_responses(form_id: str, current_user: UserOut = Depends(get_current_user)):
     db = get_database()
     if not ObjectId.is_valid(form_id):
         raise HTTPException(status_code=400, detail="Invalid form ID format")
