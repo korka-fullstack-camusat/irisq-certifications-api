@@ -530,10 +530,12 @@ async def update_response_status(id: str, status_update: StatusUpdate = Body(...
 
     raise HTTPException(status_code=404, detail=f"Response {id} not found")
 
-@router.delete("/responses/{id}", response_description="Delete a rejected candidature (RH only)")
+@router.delete("/responses/{id}", response_description="Delete a candidature (RH only)")
 async def delete_response(id: str, current_user: UserOut = Depends(require_role(["RH"]))):
-    """Hard-delete a candidature. Only allowed when the dossier has been
-    explicitly rejected — prevents accidental loss of in-flight applications.
+    """Hard-delete a candidature, whatever its status.
+
+    Exception : une copie d'examen déjà soumise ou notée doit être conservée,
+    sauf si le dossier a été explicitement rejeté.
     """
     db = get_database()
     if not ObjectId.is_valid(id):
@@ -543,13 +545,28 @@ async def delete_response(id: str, current_user: UserOut = Depends(require_role(
     if not response_doc:
         raise HTTPException(status_code=404, detail=f"Response {id} not found")
 
-    if response_doc.get("status") != "rejected":
+    # Condition portée par la requête : une copie soumise entre-temps est protégée.
+    deleted = await db["responses"].delete_one({
+        "_id": ObjectId(id),
+        "$or": [
+            {"status": "rejected"},
+            {"exam_status": {"$nin": ["submitted", "graded"]}, "final_decision": None},
+        ],
+    })
+    if deleted.deleted_count == 0:
         raise HTTPException(
             status_code=409,
-            detail="Seules les candidatures rejetées peuvent être supprimées.",
+            detail="Ce candidat a déjà passé l'examen : sa candidature ne peut pas être supprimée.",
         )
 
-    await db["responses"].delete_one({"_id": ObjectId(id)})
+    # Seul le premier dossier d'un candidat porte le mot de passe envoyé par email :
+    # on le transmet à ses autres dossiers pour qu'il garde l'accès à son espace.
+    public_id = response_doc.get("public_id")
+    if public_id and response_doc.get("credentials_sent") and response_doc.get("password_hash"):
+        await db["responses"].update_many(
+            {"public_id": public_id, "email": response_doc.get("email")},
+            {"$set": {"password_hash": response_doc["password_hash"], "credentials_sent": True}},
+        )
 
     # Keep the form's response counter in sync so the dashboard stays accurate.
     form_id = response_doc.get("form_id")
@@ -567,7 +584,7 @@ async def delete_response(id: str, current_user: UserOut = Depends(require_role(
         user_role=current_user.role,
         user_name=current_user.full_name,
         resource_label=response_doc.get("public_id", id),
-        details={"name": response_doc.get("name"), "certification": response_doc.get("answers", {}).get("Certification souhaitée")},
+        details={"name": response_doc.get("name"), "certification": response_doc.get("answers", {}).get("Certification souhaitée"), "status": response_doc.get("status")},
     )
 
     return {"status": "deleted", "id": id}
