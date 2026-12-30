@@ -449,7 +449,7 @@ async def list_multi_candidatures(
 
 
 @router.get("/forms/{form_id}/responses", response_description="Get all responses for a form")
-async def list_responses(form_id: str, current_user: UserOut = Depends(get_current_user)):
+async def list_responses(form_id: str, current_user: UserOut = Depends(require_role(["RH", "EVALUATEUR", "CORRECTEUR", "COMITE"]))):
     db = get_database()
     if not ObjectId.is_valid(form_id):
         raise HTTPException(status_code=400, detail="Invalid form ID format")
@@ -781,7 +781,7 @@ async def unblock_exam(
 
 
 @router.patch("/responses/{id}/anti-cheat", response_description="Submit technical exam with anti-cheat report")
-async def submit_exam_with_anticheat(id: str, submission: AntiCheatUpdate = Body(...)):
+async def submit_exam_with_anticheat(id: str, background_tasks: BackgroundTasks, submission: AntiCheatUpdate = Body(...)):
     db = get_database()
 
     if ObjectId.is_valid(id):
