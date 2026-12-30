@@ -12,7 +12,7 @@ Flow:
 
 import secrets
 from datetime import datetime, timedelta
-from typing import Optional, List
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, status, BackgroundTasks
 from fastapi.security import OAuth2PasswordBearer
@@ -22,6 +22,8 @@ from bson import ObjectId
 
 from database import get_database, get_fs
 from email_service import notify_candidate_password_reset, notify_exam_started  # noqa: F401
+from services import live_monitor
+from services.exam_rooms import apply_room, find_candidate_room, room_info
 from utils.security import SECRET_KEY, ALGORITHM, verify_password, get_password_hash
 
 
@@ -362,7 +364,8 @@ async def candidate_exam(candidate=Depends(get_current_candidate)):
     ).sort("created_at", -1).limit(1).to_list(1)
     if not exams:
         return None
-    return _serialize_exam(exams[0])
+    room = await find_candidate_room([str(candidate["_id"])], str(exams[0]["_id"]))
+    return apply_room(_serialize_exam(exams[0]), room)
 
 
 @router.get("/exams-all")
@@ -397,7 +400,12 @@ async def candidate_exams_all(candidate=Depends(get_current_candidate)):
             {"certification": cert}
         ).sort("created_at", -1).limit(1).to_list(1)
         if exams:
-            result.append(_serialize_exam(exams[0]))
+            ids = [
+                str(d["_id"]) for d in all_docs
+                if (d.get("answers") or {}).get("Certification souhaitée") == cert
+            ]
+            room = await find_candidate_room(ids, str(exams[0]["_id"]))
+            result.append(apply_room(_serialize_exam(exams[0]), room))
 
     return result
 
@@ -418,6 +426,10 @@ async def candidate_ensure_exam_content(
     exam = await db["exams"].find_one({"_id": ObjectId(exam_id)})
     if not exam:
         raise HTTPException(status_code=404, detail="Examen introuvable.")
+
+    room = await find_candidate_room(await _own_response_ids(candidate), exam_id)
+    if room and room["status"] != "open":
+        raise HTTPException(status_code=409, detail="La salle d'examen n'est pas ouverte.")
 
     # Si le contenu HTML est déjà présent ET contient du texte visible → rien à faire.
     # Un HTML "whitespace-only" (<div>&nbsp;</div>) est considéré comme vide :
@@ -470,6 +482,49 @@ async def candidate_ensure_exam_content(
     except Exception as e:
         print(f"[ensure-content] Erreur re-parsing exam {exam_id}: {e}")
         return _serialize_exam(exam)
+
+
+async def _own_response_ids(candidate: dict) -> list[str]:
+    """Tous les dossiers du candidat connecté (même matricule)."""
+    public_id = candidate.get("public_id")
+    if not public_id:
+        return [str(candidate["_id"])]
+    docs = await get_database()["responses"].find({"public_id": public_id}, {"_id": 1}).to_list(20)
+    return [str(d["_id"]) for d in docs]
+
+
+class LiveIn(BaseModel):
+    response_id: str
+    exam_id: str
+    phase: Literal["waiting", "exam"]
+    answered: int = Field(0, ge=0, le=10_000)
+    total: int = Field(0, ge=0, le=10_000)
+    time_left: int = Field(0, ge=0, le=1_000_000)
+    camera: bool = False
+    fullscreen: bool = False
+    alert_count: int = Field(0, ge=0, le=1_000_000)
+    alerts: List[str] = Field(default_factory=list, max_length=10)
+    frame: Optional[str] = Field(None, max_length=live_monitor.MAX_FRAME_CHARS)
+
+
+@router.post("/exam/live")
+async def candidate_exam_live(payload: LiveIn = Body(...), candidate=Depends(get_current_candidate)):
+    """Signal régulier du candidat : présence, avancement, alertes et image webcam.
+
+    Renvoie l'état de sa salle, et `watched` : l'image n'est envoyée que si un
+    surveillant regarde réellement la salle.
+    """
+    if payload.response_id not in await _own_response_ids(candidate):
+        raise HTTPException(status_code=403, detail="Ce dossier n'est pas le vôtre.")
+    room = await find_candidate_room([payload.response_id], payload.exam_id)
+    if not room:
+        return {"room": None, "watched": False}
+    room_id = str(room["_id"])
+    state = payload.model_dump(exclude={"response_id", "exam_id", "frame"})
+    state["alerts"] = [a[:200] for a in payload.alerts]
+    live_monitor.record(payload.response_id, room_id, state, payload.frame if payload.phase == "exam" else None)
+    return {"room": room_info(room), "watched": payload.phase == "exam" and live_monitor.is_watched(room_id)}
+
 
 class ReportBlockedIn(BaseModel):
     reason: str = "Rechargement de page pendant l'examen"

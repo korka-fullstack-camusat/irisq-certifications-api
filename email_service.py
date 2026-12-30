@@ -6,6 +6,7 @@ via FastAPI background_tasks.add_task() sans problème.
 
 import httpx
 import os
+from html import escape
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -631,6 +632,80 @@ def notify_correcteur_assignment(to_email: str, full_name: str, password: str, c
     </div>
     """
     send_email(to_email, subject, html_body)
+
+
+def _surveillant_email(to_email: str, subject: str, heading: str, intro: str, rows: list[tuple[str, str]], note: str, button: str) -> bool:
+    """Gabarit commun aux e-mails surveillants. `intro` est du HTML déjà échappé."""
+    lines = "".join(
+        f"""<tr>
+                    <td style="padding:12px 16px;color:#64748b;font-weight:600;border-bottom:1px solid #e2e8f0;">{escape(label)}</td>
+                    <td style="padding:12px 16px;color:#1a237e;font-weight:700;text-align:right;border-bottom:1px solid #e2e8f0;">{escape(value)}</td>
+                </tr>"""
+        for label, value in rows
+    )
+    html_body = f"""
+    <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:560px;margin:0 auto;background:#f4f6f9;padding:32px 16px;">
+        <div style="text-align:center;margin-bottom:28px;">
+            <img src="{FRONTEND_URL}/logo.png" alt="IRISQ" width="64" height="64"
+                 style="border-radius:50%;border:3px solid #2e7d32;padding:4px;background:white;"/>
+            <div style="color:#1a237e;font-weight:800;font-size:12px;letter-spacing:0.25em;text-transform:uppercase;margin-top:8px;">
+                IRISQ-CERTIFICATION
+            </div>
+        </div>
+        <div style="background:white;border-radius:16px;padding:32px;border:1px solid #e2e8f0;">
+            <h2 style="color:#1a237e;font-size:20px;font-weight:800;text-align:center;margin:0 0 8px;">{escape(heading)}</h2>
+            <p style="color:#475569;font-size:14px;line-height:1.7;text-align:center;margin:0 0 24px;">{intro}</p>
+            <table style="width:100%;font-size:14px;border-collapse:collapse;background:#f8fafc;border-radius:10px;overflow:hidden;">{lines}</table>
+            <div style="text-align:center;margin-top:28px;">
+                <a href="{FRONTEND_URL}/login"
+                   style="display:inline-block;background:#1a237e;color:white;padding:13px 36px;border-radius:10px;text-decoration:none;font-size:14px;font-weight:700;">
+                    {escape(button)}
+                </a>
+            </div>
+            <div style="background:#fff8f1;border-left:4px solid #f97316;padding:14px;border-radius:0 8px 8px 0;margin-top:24px;">
+                <p style="color:#9a3412;font-size:13px;margin:0;line-height:1.5;">{escape(note)}</p>
+            </div>
+        </div>
+        <p style="text-align:center;color:#94a3b8;font-size:12px;margin-top:20px;">
+            © IRISQ — Institut des Risques &amp; de la Qualité
+        </p>
+    </div>
+    """
+    return send_email(to_email, subject, html_body)
+
+
+def notify_surveillant_account(to_email: str, full_name: str, password: str) -> bool:
+    """Informe une personne qu'elle fait partie des surveillants, avec ses accès."""
+    return _surveillant_email(
+        to_email,
+        "Vous faites partie des surveillants — IRISQ Certification",
+        "Bienvenue parmi les surveillants",
+        f"Bonjour <strong>{escape(full_name)}</strong>,<br>Vous faites désormais partie des surveillants "
+        "d'examen d'IRISQ Certification.<br>Voici vos accès à votre espace.",
+        [("Email", to_email), ("Mot de passe", password)],
+        "Ces identifiants sont strictement personnels. Ne les partagez avec personne.",
+        "Accéder à mon espace surveillant",
+    )
+
+
+def notify_surveillant_assignment(to_email: str, full_name: str, exam_title: str, certification: str, scheduled_at, candidate_count: int) -> bool:
+    """Informe un surveillant qu'un examen lui est confié. `scheduled_at` est en UTC (= heure de Dakar)."""
+    return _surveillant_email(
+        to_email,
+        f"Examen à surveiller le {scheduled_at:%d/%m/%Y à %H:%M} — IRISQ Certification",
+        "Un examen vous est confié",
+        f"Bonjour <strong>{escape(full_name)}</strong>,<br>Vous êtes désigné(e) pour surveiller l'examen ci-dessous.",
+        [
+            ("Examen", exam_title),
+            ("Certification", certification),
+            ("Date", f"{scheduled_at:%d/%m/%Y}"),
+            ("Heure", f"{scheduled_at:%H:%M} (heure de Dakar, GMT)"),
+            ("Candidats", str(candidate_count)),
+        ],
+        "Le jour de l'examen, connectez-vous et cliquez sur « Lancer la salle » : "
+        "les candidats ne peuvent pas commencer avant.",
+        "Ouvrir mon espace surveillant",
+    )
 
 
 def notify_evaluateur_correction_signed(evaluateur_email: str, correcteur_name: str, correcteur_email: str, candidate_count: int):

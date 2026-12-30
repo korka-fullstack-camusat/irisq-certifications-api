@@ -40,7 +40,10 @@ async def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(
     return {"access_token": access_token, "token_type": "bearer"}
 
 @router.post("/register", response_model=UserOut)
-async def register(user: UserCreate):
+async def register(
+    user: UserCreate,
+    current_user: UserOut = Depends(require_role(["RH", "EVALUATEUR"])),
+):
     db = get_database()
     email = user.email.lower().strip()
     

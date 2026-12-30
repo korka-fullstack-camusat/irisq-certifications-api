@@ -6,7 +6,7 @@ from bson import ObjectId
 class UserCreate(BaseModel):
     email: EmailStr
     password: str
-    role: str # "RH", "EVALUATEUR", "CORRECTEUR"
+    role: str # "RH", "EVALUATEUR", "CORRECTEUR", "SURVEILLANT"
     full_name: Optional[str] = None
 
 class UserInDB(BaseModel):

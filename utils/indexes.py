@@ -71,6 +71,11 @@ async def create_indexes() -> None:
         IndexModel([("created_at", DESCENDING)]),
     ], "exams")
 
+    # ── exam_rooms ─────────────────────────────────────────────────────────────
+    await _safe_create_indexes(db["exam_rooms"], [
+        IndexModel([("exam_id", ASCENDING), ("response_ids", ASCENDING)]),
+    ], "exam_rooms")
+
     # ── forms ──────────────────────────────────────────────────────────────────
     await _safe_create_indexes(db["forms"], [
         IndexModel([("title", ASCENDING)]),
